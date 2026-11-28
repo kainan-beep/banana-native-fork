@@ -5,6 +5,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+uint64_t dm_nvn_frame_count(void) { return 0; }   // (oot_wide.c camera_log: o contador de quadros do host)
+
 static module_t test_modules[1];
 module_t *g_mod = test_modules;
 int g_nmod;

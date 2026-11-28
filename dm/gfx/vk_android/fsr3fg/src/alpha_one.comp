@@ -1,0 +1,20 @@
+#version 450
+// O passe final do frame generation do FSR 3 (vka_fsr3fg.c): a imagem interna da interpolação para a saída, com alfa = 1.
+// 1. O passe de interpolação do SDK grava no alfa o peso do inpainting (ffx_frameinterpolation.h, StoreFrameinterpolationOutput(fColor, fInPaintingWeight)),
+//    0 na maior parte do quadro; no backend HLSL do SDK a saída é RGB e o alfa some. Aqui a saída que a tela mostra só recebe pixels com alfa 1, mesmo enquanto
+//    este passe ainda escreve: o compositor do Android mostrava o quadro gerado transparente (preto, ou piscando) quando respeitava o alfa.
+// 2. Numa troca de cena (o detector do fluxo óptico marcou um corte em algum dos 4 últimos quadros: os bits de histórico do slot 1, como HasSceneChanged do SDK)
+//    e nos 10 quadros depois de um reset (o contador COUNTER_FRAME_INDEX_SINCE_LAST_RESET, índice 1: nesses quadros o SDK força o resultado dos vetores do jogo,
+//    ffx_frameinterpolation.h fFrameIndexFactor, e com vetores do jogo zerados isso é uma mistura 50/50 dos dois quadros, um fantasma), a saída é o quadro atual
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D src;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst;
+layout(set = 0, binding = 2, rgba8) uniform readonly image2D cur;
+layout(set = 0, binding = 3, r32ui) uniform readonly uimage2D scd;
+layout(set = 0, binding = 4) readonly buffer Counters { uint data[]; } counters;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), s = imageSize(dst);
+    if (p.x >= s.x || p.y >= s.y) return;
+    bool cut = (imageLoad(scd, ivec2(1, 0)).x & 0xfu) != 0u || counters.data[1] < 10u;
+    imageStore(dst, p, vec4((cut ? imageLoad(cur, p) : imageLoad(src, p)).rgb, 1.0));
+}

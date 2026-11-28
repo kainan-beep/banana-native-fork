@@ -233,7 +233,7 @@ static int rebuild_now(VkExtent2D e, int flow, size_t gens, int quality) {
     VkImage imgs[LSFG_MAX_GENERATIONS] = {0};
     for (size_t i = 0; i < gens && i < LSFG_MAX_GENERATIONS; i++) { if (!(F.out[i] = out_new(e, (int)i, &F.out_view[i]))) { teardown(); return 0; } imgs[i] = F.out[i]->img; }
     uint64_t t0 = now_ns();
-    if (F.fsr3) { if (!(F.fc = fsr3fg_chain_new(e, gens, imgs))) { teardown(); return 0; } }
+    if (F.fsr3) { if (!(F.fc = fsr3fg_chain_new(e, gens, imgs, F.out_view))) { teardown(); return 0; } }
     else F.chain = lsfg_chain_new(&F.mods, e, flow ? flow / 100.0f : 1.0f, gens, quality, imgs, F.out_view);
     if (!F.chain && !F.fc) { teardown(); return 0; }
     F.ext = e; F.flow = flow; F.gens = gens; F.quality = quality; F.cgen++;
@@ -286,8 +286,7 @@ static float half_f(uint16_t h) {
     return s ? -v : v;
 }
 static void fg_dump(unsigned k, uint64_t count, size_t ng) {
-    if (!F.chain) return;   // (o backend FSR 3 não tem as imagens de depuração do LSFG)
-    lsfg_dbg_img im[16]; int n = lsfg_chain_debug_images(F.chain, im, 12);
+    lsfg_dbg_img im[16]; int n = F.fc ? fsr3fg_chain_debug_images(F.fc, count, im, 12) : F.chain ? lsfg_chain_debug_images(F.chain, im, 12) : 0;
     for (size_t g = 0; g < ng && n < 16; g++) { static const char *gn[3] = {"gen0", "gen1", "gen2"}; im[n++] = (lsfg_dbg_img){F.out[g]->img, F.ext, VK_FORMAT_R8G8B8A8_UNORM, gn[g]}; }
     VkDeviceSize off[16], tot = 0;
     for (int i = 0; i < n; i++) { int bpp = im[i].fmt == VK_FORMAT_R8_UNORM ? 1 : im[i].fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4; off[i] = tot; tot += ((VkDeviceSize)im[i].ext.width * im[i].ext.height * bpp + 255) & ~(VkDeviceSize)255; }
@@ -408,7 +407,7 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     // area) for 10 s, it rises a step, never above the user's. Each step makes the chain again (its pipelines are kept). The pacer only drops generated frames when the
     // game slows; this lowers their cost first
     {
-        int user = flow > 0 ? flow : 100, budget = VKA_ENV("DM_LSFG_AUTOFLOW", 25);
+        int user = flow > 0 ? flow : 100, budget = F.fsr3 ? 0 : VKA_ENV("DM_LSFG_AUTOFLOW", 25);   // (o FSR 3 tem a resolução do fluxo dele: DM_FSR3FG_FLOW_HALF)
         if (budget <= 0 || !F.auto_flow || F.auto_flow > user || F.af_user != user) { F.auto_flow = user; F.af_user = user; F.af_dir = 0; }
         else if (F.fg_ms > 0 && tnow - F.fg_at < 1.0 && F.pacer.smoothed_interval > 0) {
             double share = F.fg_ms / (F.pacer.smoothed_interval * 1e3) * 100.0, up = F.auto_flow + 25 > user ? user : F.auto_flow + 25;
@@ -438,6 +437,17 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     size_t ng = warm && F.warm_streak >= 2 ? plan.generations : 0;
     if (ng > F.gens) ng = F.gens;
     probe_poll();   // (the still-picture check: the submissions done since)
+    // FSR 3: nenhum quadro gerado num engasgo (DM_FSR3FG_HITCH=<x 10>, ao vivo, padrão 16 = 1,6 vezes o intervalo suavizado; 0 desliga). Um quadro do jogo que chega muito
+    // depois do anterior (um shader sendo compilado, uma área carregando: os objetos sem shader ainda nem são desenhados) dá uma interpolação entre duas imagens
+    // distantes ou incompletas, que piscava na tela; a interpolação recomeça do zero no quadro seguinte (fsr3fg_chain_reset_interp)
+    if (F.fc) {
+        static double last_t; double t_now = game_t > 0 ? game_t : tnow, dt = last_t > 0 ? t_now - last_t : 0; last_t = t_now;
+        int hx = VKA_ENV("DM_FSR3FG_HITCH", 16);
+        if (hx > 0 && dt > 0 && F.pacer.smoothed_interval > 0 && dt > F.pacer.smoothed_interval * hx / 10.0) {
+            if (ng) { static unsigned nh; if (nh++ < 8) VLOG("frame generation (FSR 3): game frame after %.1f ms (smoothed %.1f ms): not generating across the hitch", dt * 1e3, F.pacer.smoothed_interval * 1e3); }
+            ng = 0; fsr3fg_chain_reset_interp(F.fc);
+        }
+    }
     int still = ng && F.still >= 2 && F.probe_buf && VKA_ENV("DM_LSFG_STILL", 1);
     if (still) { ng = 0; F.pacer.issued = 0; F.still_frames++; }
     // The panel shows one image a refresh (FIFO): more images per game frame than refreshes in the game's period hold the present thread, and the game behind it, to a
@@ -515,7 +525,11 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     F.fr[k].timed = timed; F.fr[k].serial = in_order; F.fr[k].ng = ng; F.fr[k].flow = F.flow; F.fr[k].cgen = F.cgen;
     vka_barrier(cb);   // the outputs for the presents after this
     // C's UI layer over the generated frames, and frame C again across a scene cut (DM_FG_CUT=repeat) or a change between pre-UI and post-UI input. Off: nothing recorded
-    if (ng && !F.fc && (use_pre || cutg || force)) vka_fgui_post(cb, k, lsfg_chain_input(F.chain, count + 1), lsfg_chain_input(F.chain, count), F.out_view, ng, e.width, e.height, &u, use_pre, force, dch, count);
+    // A interface da camada do jogo (DM_FG_UI=layer) sobre cada quadro gerado, também com o FSR 3: as duas entradas da cadeia dele (A = anterior, C = atual)
+    if (ng && (use_pre || cutg || force)) {
+        VkImage in_a = F.fc ? fsr3fg_chain_input(F.fc, count + 1) : lsfg_chain_input(F.chain, count + 1), in_cc = F.fc ? fsr3fg_chain_input(F.fc, count) : lsfg_chain_input(F.chain, count);
+        vka_fgui_post(cb, k, in_a, in_cc, F.out_view, ng, e.width, e.height, &u, use_pre, force, dch, count);
+    }
     if (warm && F.probe_buf) {   // the still-picture check's probe, behind the barrier above (the shared passes wrote it)
         VkExtent2D pe; VkImage pimg = F.fc ? fsr3fg_chain_probe(F.fc, &pe) : lsfg_chain_probe(F.chain, &pe);
         VkBufferImageCopy pc = {(VkDeviceSize)k * F.probe_stride, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {pe.width, pe.height, 1}};

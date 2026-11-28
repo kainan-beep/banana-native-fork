@@ -243,11 +243,35 @@ static void thumb(uint64_t *r) {
     }
 }
 
+// DM_FSR3FG_CAMERA_LOG=1 (diagnóstico, ao vivo): a matriz de visão candidata da câmera, para validar no celular antes de virar vetores de movimento para o FSR 3.
+// No portão da câmera em main+0x4c5340 (o de registrador 20: x20 a projeção, x19 o dono do par) o jogo carrega o par de [x19+0x18], a projeção de [par+0x10] e a câmera
+// de [par+0x08], e copia três linhas de 16 bytes de câmera+0x08, +0x18 e +0x28 (main+0x4c5390..0x4c53b8; achado por Codex na desmontagem, a validar: a direção da
+// transformação e se as linhas já estão atualizadas nesse ponto). A quarta linha afim (0, 0, 0, 1) é acrescentada. A projeção não é logada: ela sai dos campos que este
+// arquivo já lê (near +0x98, far +0x9c, tangente +0xac, aspecto +0xb0), sem portão novo (um portão novo exigiria preparar o pacote do jogo de novo)
+static void camera_log(uint64_t *r) {
+    const char *enabled = getenv("DM_FSR3FG_CAMERA_LOG");
+    if (!enabled || strcmp(enabled, "1") || strcmp(dm_main_build(), OOT_MAIN_BUILD)) return;
+    uintptr_t pair = 0, camera = 0;
+    if (!r[19]) return;
+    memcpy(&pair, (const void *)(uintptr_t)(r[19] + 0x18), 8);
+    if (!pair) return;
+    memcpy(&camera, (const void *)(pair + 8), 8);
+    if (!camera) return;
+    float m[16] = {0};
+    memcpy(m, (const void *)(camera + 8), 48);
+    m[15] = 1;
+    uint64_t proj = r[20];
+    LOG("oot camera: frame=%llu view lens=%p cam=%p [%g %g %g %g] [%g %g %g %g] [%g %g %g %g]; proj near %g far %g tan %g aspect %g",
+        (unsigned long long)dm_nvn_frame_count(), (void *)(uintptr_t)proj, (void *)camera, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11],
+        proj ? rdf(proj + P_NEAR) : 0.0f, proj ? rdf(proj + P_FAR) : 0.0f, proj ? rdf(proj + P_TAN) : 0.0f, proj ? rdf(proj + P_ASPECT) : 0.0f);
+}
+
 // The gate number's upper bits (param): the site kind from bit 5 (0 camera, 1 HUD, 2 movie, 3 save picture, 4 model LOD: the scene manager in the register of bits 0-4), the register of a camera site in bits 0-4 (patches.py)
 static void oot_wide_gate(uint64_t *r, int param) {
     if (param < 0) return;
     switch (param >> 5) {
-    case 0: if ((param & 31) <= 28) fix(r[param & 31]); break;
+    case 0: if (param == 20) camera_log(r);
+            if ((param & 31) <= 28) fix(r[param & 31]); break;
     case 1: hud(r); break;
     case 2: movie(r); break;
     case 3: thumb(r); break;
