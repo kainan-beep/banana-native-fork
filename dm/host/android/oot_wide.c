@@ -248,15 +248,64 @@ static void thumb(uint64_t *r) {
 // de [par+0x08], e copia três linhas de 16 bytes de câmera+0x08, +0x18 e +0x28 (main+0x4c5390..0x4c53b8; achado por Codex na desmontagem, a validar: a direção da
 // transformação e se as linhas já estão atualizadas nesse ponto). A quarta linha afim (0, 0, 0, 1) é acrescentada. A projeção não é logada: ela sai dos campos que este
 // arquivo já lê (near +0x98, far +0x9c, tangente +0xac, aspecto +0xb0), sem portão novo (um portão novo exigiria preparar o pacote do jogo de novo)
+#include <math.h>
+#include <sys/mman.h>
+#include <unistd.h>
+// DM_FSR3FG_CAMERA_LOG=2 (diagnóstico): procura matrizes de visão perto dos objetos da câmera, porque a candidata em câmera+0x08 ficou fixa com a câmera girando
+// (não é a câmera principal). Varre [base - 0x400, base + 0x800) de quatro bases (o dono do par x19, o par, a câmera candidata, a lente x20) em passos de 4 bytes
+// atrás de 12 floats no formato 3x4 (sead::Matrix34f: três linhas de 4) cujas linhas 3x3 têm tamanho 1 e são perpendiculares; loga cada achado com a base, o
+// deslocamento e os valores, a cada 30 quadros. Girando a câmera, a matriz de visão é a que muda junto. Cada página é conferida com mincore antes da leitura
+static int page_ok(uintptr_t a) {
+    static long ps; if (!ps) ps = sysconf(_SC_PAGESIZE);
+    unsigned char v; uintptr_t pg = a & ~(uintptr_t)(ps - 1);
+    return mincore((void *)pg, (size_t)ps, (void *)&v) == 0;   // (o vetor é unsigned char * no Android e char * no macOS dos testes)
+}
+static int rot_like(const float *m) {
+    for (int i = 0; i < 12; i++) if (!isfinite(m[i]) || fabsf(m[i]) > 1e6f) return 0;
+    for (int i = 0; i < 3; i++) {
+        float n = m[4 * i] * m[4 * i] + m[4 * i + 1] * m[4 * i + 1] + m[4 * i + 2] * m[4 * i + 2];
+        if (fabsf(n - 1.0f) > 0.02f) return 0;
+    }
+    for (int i = 0; i < 3; i++) for (int j = i + 1; j < 3; j++) {
+        float d = m[4 * i] * m[4 * j] + m[4 * i + 1] * m[4 * j + 1] + m[4 * i + 2] * m[4 * j + 2];
+        if (fabsf(d) > 0.02f) return 0;
+    }
+    // a identidade (e as trocas de sinal dela, como a candidata fixa) não interessa: uma câmera de jogo quase nunca está alinhada aos eixos
+    int axis = 0; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) if (fabsf(fabsf(m[4 * i + j]) - 1.0f) < 1e-4f) axis++;
+    return axis < 3;
+}
+static void camera_scan(uint64_t *r, uintptr_t pair, uintptr_t camera) {
+    static uint64_t last; uint64_t f = dm_nvn_frame_count();
+    if (f < last + 30) return;
+    last = f;
+    const struct { const char *name; uintptr_t base; } b[] = {{"owner", (uintptr_t)r[19]}, {"pair", pair}, {"cam", camera}, {"lens", (uintptr_t)r[20]}};
+    int found = 0;
+    for (int k = 0; k < 4; k++) {
+        if (!b[k].base) continue;
+        uintptr_t lo = (b[k].base - 0x400) & ~(uintptr_t)3, hi = b[k].base + 0x800;
+        for (uintptr_t a = lo; a + 48 <= hi; a += 4) {
+            if (!page_ok(a) || !page_ok(a + 47)) { a = (a | 0xfff) - 3; continue; }   // a página seguinte, alinhada (o laço soma 4)
+            float m[12]; memcpy(m, (const void *)a, 48);
+            if (!rot_like(m)) continue;
+            if (++found > 24) return;
+            LOG("oot camera scan: frame=%llu %s%+lld [%.3f %.3f %.3f | %.2f] [%.3f %.3f %.3f | %.2f] [%.3f %.3f %.3f | %.2f]", (unsigned long long)f, b[k].name,
+                (long long)(a - b[k].base), m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
+        }
+    }
+    if (!found) LOG("oot camera scan: frame=%llu nothing rotation-like near the camera objects", (unsigned long long)f);
+}
+
 static void camera_log(uint64_t *r) {
     const char *enabled = getenv("DM_FSR3FG_CAMERA_LOG");
-    if (!enabled || strcmp(enabled, "1") || strcmp(dm_main_build(), OOT_MAIN_BUILD)) return;
+    if (!enabled || (strcmp(enabled, "1") && strcmp(enabled, "2")) || strcmp(dm_main_build(), OOT_MAIN_BUILD)) return;
+    const int scan = !strcmp(enabled, "2");
     uintptr_t pair = 0, camera = 0;
     if (!r[19]) return;
     memcpy(&pair, (const void *)(uintptr_t)(r[19] + 0x18), 8);
     if (!pair) return;
     memcpy(&camera, (const void *)(pair + 8), 8);
     if (!camera) return;
+    if (scan) { camera_scan(r, pair, camera); return; }
     float m[16] = {0};
     memcpy(m, (const void *)(camera + 8), 48);
     m[15] = 1;
