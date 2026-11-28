@@ -1,0 +1,42 @@
+#version 450
+// Motion vectors de câmera para a interpolação do FSR 3 (vka_fsr3fg.c, DM_FSR3FG_CAMERA_MV=1; a câmera e a profundidade vêm de vka_fgcam.c).
+// Para cada pixel do quadro: a profundidade da cena dá o z de view (projeção perspectiva estilo GL: clip.z = P22 z + P23, clip.w = P32 z), a view inversa
+// do quadro atual leva o ponto ao mundo, e a view-projection do quadro anterior o leva à tela anterior. O vetor é (uv anterior - uv atual), em UV, como os
+// vetores dilatados que o upscaler do SDK entrega à interpolação. A profundidade de saída é a invertida infinita (perto / distância), o que o SDK espera.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D depth;
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D mv;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D odepth;
+layout(set = 0, binding = 3, std140) uniform Consts {
+    vec4 inv_view[3];   // a view inversa do quadro atual (linhas 3x4)
+    vec4 prev_vp[4];    // a view-projection do quadro anterior (linhas)
+    vec4 proj;          // P00, P11, P22, P23
+    vec4 misc;          // P32, a profundidade já em NDC (1) ou em [0, 1] (0), y da NDC para cima no topo da imagem (1), a profundidade lida de cabeça para baixo (1)
+    vec4 near_;         // o plano perto, para a profundidade de saída
+} k;
+layout(set = 0, binding = 1000) uniform sampler lin;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), sz = imageSize(mv);
+    if (p.x >= sz.x || p.y >= sz.y) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(sz);
+    ivec2 ds = textureSize(sampler2D(depth, lin), 0);
+    vec2 duv = vec2(uv.x, k.misc.w > 0.5 ? 1.0 - uv.y : uv.y);
+    float d = texelFetch(sampler2D(depth, lin), clamp(ivec2(duv * vec2(ds)), ivec2(0), ds - 1), 0).r;
+    float nz = k.misc.y > 0.5 ? d : d * 2.0 - 1.0;
+    float den = k.misc.x * nz - k.proj.z;
+    float vz = abs(den) > 1e-12 ? k.proj.w / den : -1e9;   // o fundo (sem geometria): muito longe
+    float w = k.misc.x * vz;
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, k.misc.z > 0.5 ? 1.0 - 2.0 * uv.y : uv.y * 2.0 - 1.0);
+    vec4 v = vec4(ndc.x * w / k.proj.x, ndc.y * w / k.proj.y, vz, 1.0);
+    vec4 wp = vec4(dot(k.inv_view[0], v), dot(k.inv_view[1], v), dot(k.inv_view[2], v), 1.0);
+    vec4 c = vec4(dot(k.prev_vp[0], wp), dot(k.prev_vp[1], wp), dot(k.prev_vp[2], wp), dot(k.prev_vp[3], wp));
+    vec2 m = vec2(0.0);
+    if (c.w > 1e-6) {
+        vec2 pn = c.xy / c.w;
+        vec2 puv = vec2(pn.x * 0.5 + 0.5, k.misc.z > 0.5 ? 0.5 - 0.5 * pn.y : pn.y * 0.5 + 0.5);
+        m = puv - uv;
+    }
+    imageStore(mv, p, vec4(m, 0.0, 0.0));
+    imageStore(odepth, p, vec4(clamp(k.near_.x / max(-vz, k.near_.x), 0.0, 1.0), 0.0, 0.0, 0.0));
+}

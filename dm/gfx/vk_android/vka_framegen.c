@@ -17,6 +17,7 @@
 #ifdef NX_LSFG
 #include "lsfg/lsfg.h"
 #include "vka_fsr3fg.h"
+#include "vka_fgcam.h"
 #endif
 
 static _Atomic int g_on = -1, g_mult = 2, g_target, g_flow = 75, g_quality, g_state;   // g_state: 0 off, 1 generating, 2 on and not generating, -1 unavailable
@@ -500,6 +501,14 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     // DM_FG_UI=layer: the chain reads this frame's picture without UI (vka_fgui.c), when its frame has one of the chain's size
     vka_fgui_frame u; int ugot = vka_fgui_take(serial, &u);
     if (F.fc) fsr3fg_chain_begin(F.fc, cb);
+    if (F.fc && vka_fgcam_on()) {   // DM_FSR3FG_CAMERA_MV: a câmera e a profundidade da cena deste quadro (vka_fgcam.c), para os motion vectors de câmera
+        vka_fgcam fc = {0}; VkImageView dv = VK_NULL_HANDLE;
+        if (vka_fgcam_take(&fc)) {
+            vka_img *di = vka_tex_get(&fc.depth, cb);
+            if (di && (di->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) dv = vka_view(di, di->f.vk, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1, NULL);
+        }
+        fsr3fg_chain_camera(F.fc, dv, fc.inv_view, fc.vp, fc.proj);
+    }
     VkImage in_c = F.fc ? fsr3fg_chain_input(F.fc, count) : lsfg_chain_input(F.chain, count);   // the input this frame is copied into
     int use_pre = ugot && u.has_ui && vka_fgui_layer() && u.w == e.width && u.h == e.height && !cx && !cy, cutg = vka_fgui_cut();
     if (use_pre) {

@@ -31,15 +31,17 @@
 #include "fsr3fg/fi_inpainting_pyramid.h"
 #include "fsr3fg/fi_inpainting.h"
 #include "fsr3fg/alpha_one.h"
+#include "fsr3fg/camera_mv.h"
+#include <float.h>
 
 // Os passes e os tipos de binding na ordem do shader (docs/fsr3fg/bindings.txt): T imagem amostrada, I imagem de armazenamento, U bloco uniforme,
 // B storage buffer, - um número de binding que o shader não declara. Os passes da interpolação têm ainda o sampler linear no binding 1000
 enum { P_LUMA, P_PYR, P_HIST, P_DIV, P_SEARCH, P_FILTER, P_SCALE,
-       P_FI_SETUP, P_FI_RPD, P_FI_GMV, P_FI_GPYR, P_FI_OFV, P_FI_DISO, P_FI_INTERP, P_FI_IPYR, P_FI_INPAINT, P_ALPHA, P_N };
+       P_FI_SETUP, P_FI_RPD, P_FI_GMV, P_FI_GPYR, P_FI_OFV, P_FI_DISO, P_FI_INTERP, P_FI_IPYR, P_FI_INPAINT, P_ALPHA, P_MV, P_N };
 #define P_FI_FIRST P_FI_SETUP
 #define PYR_VIEWS 13   // rw_inpainting_pyramid0..12
 static const char *const g_kinds[P_N] = {"TIU", "IIIIIIIUU", "TIU", "IIIIU", "TTIIU", "TIU", "TTTIIU",
-    "TIIIIIBU", "TTTTIU", "TTTTTIIU", "TTB" "IIIIIIIIIIIII" "UU", "TTTTT-IIU", "TTTTTTTIU", "TTTTTTTTBIU", "TB" "IIIIIIIIIIIII" "UU", "TTTT---IU", "IIIIB"};
+    "TIIIIIBU", "TTTTIU", "TTTTTIIU", "TTB" "IIIIIIIIIIIII" "UU", "TTTTT-IIU", "TTTTTTTIU", "TTTTTTTTBIU", "TB" "IIIIIIIIIIIII" "UU", "TTTT---IU", "IIIIB", "TIIU"};
 static const struct { const uint32_t *code; size_t size; } g_code[P_N] = {
     {FSR3FG_OF_PREPARE_LUMA_SPV, sizeof FSR3FG_OF_PREPARE_LUMA_SPV},
     {FSR3FG_OF_LUMINANCE_PYRAMID_SPV, sizeof FSR3FG_OF_LUMINANCE_PYRAMID_SPV},
@@ -58,10 +60,11 @@ static const struct { const uint32_t *code; size_t size; } g_code[P_N] = {
     {FSR3FG_FI_INPAINTING_PYRAMID_SPV, sizeof FSR3FG_FI_INPAINTING_PYRAMID_SPV},
     {FSR3FG_FI_INPAINTING_SPV, sizeof FSR3FG_FI_INPAINTING_SPV},
     {FSR3FG_ALPHA_ONE_SPV, sizeof FSR3FG_ALPHA_ONE_SPV},
+    {FSR3FG_CAMERA_MV_SPV, sizeof FSR3FG_CAMERA_MV_SPV},
 };
 static const char *const g_names[P_N] = {"prepare luma", "luminance pyramid", "scd histogram", "scd divergence", "search", "filter", "scale",
     "fi setup", "fi reconstruct previous depth", "fi game motion vector field", "fi game vector field inpainting pyramid", "fi optical flow vector field",
-    "fi disocclusion mask", "fi interpolation", "fi inpainting pyramid", "fi inpainting", "alpha one"};
+    "fi disocclusion mask", "fi interpolation", "fi inpainting pyramid", "fi inpainting", "alpha one", "camera mv"};
 
 // cbFI (std140, 176 bytes; ffx_frameinterpolation_callbacks_glsl.h) e cbInpaintingPyramid (16 bytes)
 typedef struct {
@@ -116,6 +119,8 @@ struct fsr3fg_chain {
     int probe_set;   // o conjunto de luma que o último fluxo óptico escreveu: a imagem de verificação de quadro parado é a desse quadro
     // As estatísticas (DM_FSR3FG_STATS): o vetor final e a saída de troca de cena copiados para um buffer visível ao host
     VkBuffer sbuf; VkDeviceMemory smem; uint8_t *smap; uint64_t stats_count; int stats_pending;
+    // Os motion vectors de câmera (DM_FSR3FG_CAMERA_MV, vka_fgcam.c): a profundidade e as matrizes deste quadro (cam_depth nulo = sem), e a view-projection do anterior
+    VkImageView cam_depth; float cam_inv_view[12], cam_vp[16], cam_proj[5], prev_vp[16]; int have_prev_vp;
 };
 
 static struct {
@@ -372,7 +377,15 @@ void fsr3fg_chain_free(fsr3fg_chain *c) {
 }
 
 VkImage fsr3fg_chain_input(fsr3fg_chain *c, uint64_t count) { return c->in_rgba[count & 1].img; }
-void fsr3fg_chain_reset_interp(fsr3fg_chain *c) { c->fi_valid = 0; }   // a próxima interpolação sem os passes de preparação (reset)
+void fsr3fg_chain_reset_interp(fsr3fg_chain *c) { c->fi_valid = 0; c->have_prev_vp = 0; }   // a próxima interpolação sem os passes de preparação (reset)
+// Em todo quadro (com ou sem quadros gerados): a câmera do quadro anterior passa a ser a "anterior", e a deste fica guardada
+void fsr3fg_chain_camera(fsr3fg_chain *c, VkImageView depth, const float inv_view[12], const float vp[16], const float proj[5]) {
+    c->have_prev_vp = depth && c->cam_depth;
+    if (c->have_prev_vp) memcpy(c->prev_vp, c->cam_vp, sizeof c->prev_vp);
+    c->cam_depth = depth;
+    if (!depth) return;
+    memcpy(c->cam_inv_view, inv_view, sizeof c->cam_inv_view); memcpy(c->cam_vp, vp, sizeof c->cam_vp); memcpy(c->cam_proj, proj, sizeof c->cam_proj);
+}
 
 // Antes da cópia do quadro para a entrada (vka_framegen.c): na primeira vez, as entradas e as saídas passam a GENERAL, o layout em que a cópia e o present as usam
 void fsr3fg_chain_begin(fsr3fg_chain *c, VkCommandBuffer cb) {
@@ -535,6 +548,22 @@ void fsr3fg_chain_generate(fsr3fg_chain *c, VkCommandBuffer cb, uint64_t count, 
     k.min_max_luminance[1] = 1.0f;
     k.tan_half_fov = tanf(atanf(tanf(fov / 2) * aspect));
     k.motion_vector_scale[0] = k.motion_vector_scale[1] = 1.0f;
+    // Com a câmera do jogo (vka_fgcam.c) e o quadro anterior dela: vetores de câmera e profundidade de verdade, com as constantes da projeção do jogo
+    // (perspectiva estilo GL de plano longe infinito; a profundidade que o passe grava é a invertida infinita, como vka_fsr3.c configura o upscaler)
+    const int cam = c->cam_depth && c->have_prev_vp && c->fi_valid;
+    const uint32_t k_mv = base + 3 * SLOT;
+    if (cam) {
+        const float *P = c->cam_proj, cnear = P[3] / (P[2] - 1.0f), ccot = P[1], caspect = P[1] / P[0];
+        k.camera_near = cnear; k.camera_far = 25000.0f;
+        k.device_to_view_depth[0] = -1.0f * (0.0f + FLT_EPSILON); k.device_to_view_depth[1] = cnear;
+        k.device_to_view_depth[2] = 1.0f / (ccot / caspect); k.device_to_view_depth[3] = 1.0f / ccot;
+        k.tan_half_fov = tanf(atanf((1.0f / ccot) * caspect));
+        struct { float inv_view[12], prev_vp[16], proj[4], misc[4], near_[4]; } mk = {0};
+        memcpy(mk.inv_view, c->cam_inv_view, sizeof mk.inv_view); memcpy(mk.prev_vp, c->prev_vp, sizeof mk.prev_vp); memcpy(mk.proj, P, 4 * sizeof(float));
+        mk.misc[0] = P[4]; mk.misc[1] = (float)VKA_ENV("DM_FSR3FG_MV_NDC", 0); mk.misc[2] = (float)VKA_ENV("DM_FSR3FG_MV_YUP", 1); mk.misc[3] = (float)VKA_ENV("DM_FSR3FG_MV_DFLIP", 0);
+        mk.near_[0] = cnear;
+        memcpy(G.ubo_map + k_mv, &mk, sizeof mk);
+    }
     memcpy(G.ubo_map + k_fi, &k, sizeof k);
     uint32_t ggx, ggy, igx, igy;
     fi_pyr gp = spd_setup(w, h, &ggx, &ggy), ip = spd_setup(w, h, &igx, &igy);
@@ -567,7 +596,8 @@ void fsr3fg_chain_generate(fsr3fg_chain *c, VkCommandBuffer cb, uint64_t count, 
         //  - a pirâmide do campo do jogo: o campo do jogo tem entrada válida em todo pixel (vetor zero), e LoadInpaintedGameFieldMv nunca a lê;
         //  - a máscara de desoclusão: com a profundidade toda igual, ComputeDepthClip dá 0 e a máscara sai (1, 1) em todo pixel. Ela vira um preenchimento com
         //    (1, 1): só pular o passe deixaria a máscara (0, 0) do setup, e a interpolação tomaria tudo por desocluído (peso de inpainting 1 na tela toda)
-        const int full = VKA_ENV("DM_FSR3FG_FULL", 0);
+        const int full = VKA_ENV("DM_FSR3FG_FULL", 0) || cam;
+        if (cam) { VkImageView v[] = {c->cam_depth, c->dmv.view, c->ddepth.view}; pass(cb, P_MV, v, k_mv, 0, rx, ry, 1); }
         if (full) {
             clear(cb, &c->recon_interp);
             vka_barrier(cb);

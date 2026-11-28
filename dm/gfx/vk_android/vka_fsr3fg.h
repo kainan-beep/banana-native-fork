@@ -20,3 +20,6 @@ void fsr3fg_chain_generate(fsr3fg_chain *c, VkCommandBuffer cb, uint64_t count, 
 // DM_LSFG_DUMP=<n> (vka_framegen.c fg_dump): as imagens do quadro count para o dump em PNG, no tipo de lsfg.h (lsfg_dbg_img: img, ext, fmt, name)
 int fsr3fg_chain_debug_images(fsr3fg_chain *c, uint64_t count, void *out, int max);
 void fsr3fg_chain_reset_interp(fsr3fg_chain *c);   // depois de um engasgo: a próxima interpolação recomeça (o reset do SDK)
+// Os motion vectors de câmera do quadro (DM_FSR3FG_CAMERA_MV, vka_fgcam.c), em todo quadro antes de fsr3fg_chain_generate: a profundidade da cena (VK_NULL_HANDLE =
+// sem câmera neste quadro) e as matrizes dele (linhas): a view inversa 3x4, a view-projection 4x4 e P00, P11, P22, P23, P32 da projeção
+void fsr3fg_chain_camera(fsr3fg_chain *c, VkImageView depth, const float inv_view[12], const float vp[16], const float proj[5]);
