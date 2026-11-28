@@ -162,11 +162,19 @@ static float dist(const nxin_touch *t, const nxhost_touch_control *c, float x, f
 static int hit(const nxin_touch *t, float x, float y) {
     int best = -1; float bd = 0;
     for (int i = 0; i < t->n; i++) {
-        const nxhost_touch_control *c = &t->c[i]; float dx, dy, d = dist(t, c, x, y, &dx, &dy);
+        const nxhost_touch_control *c = &t->c[i]; if (c->kind == NXT_ZONE) continue;   // the bands only after every control (zone)
+        float dx, dy, d = dist(t, c, x, y, &dx, &dy);
         float grab = c->kind == NXT_STICK ? STICK_GRAB : c->kind == NXT_DPAD ? DPAD_GRAB : 1;
         if (d <= c->r * grab && (best < 0 || d / c->r < bd)) { best = i; bd = d / c->r; }
     }
     return best;
+}
+static int zone(const nxin_touch *t, float x, float y) {   // the floating stick band under a touch that is on no control, or -1
+    for (int i = 0; i < t->n; i++) {
+        const nxhost_touch_control *c = &t->c[i];
+        if (c->kind == NXT_ZONE && y >= c->y && (c->stick ? x >= c->x : x <= c->x)) return i;
+    }
+    return -1;
 }
 static uint64_t dpad_dir(float dx, float dy, float r) {   // 8 directions, a centre dead spot
     if (sqrtf(dx * dx + dy * dy) < r * 0.2f) return 0;
@@ -177,6 +185,7 @@ static uint64_t dpad_dir(float dx, float dy, float r) {   // 8 directions, a cen
 }
 static void drive(nxin_touch *t, nxin_pointer *p) {   // a pointer on a control: what it presses or how far it tilts
     nxhost_touch_control *c = &t->c[p->ctl]; float dx, dy; dist(t, c, p->x, p->y, &dx, &dy);
+    if (c->kind == NXT_ZONE) { float a = t->sh > 0 ? t->sw / t->sh : 1; dx = (p->x - p->ox) * a; dy = p->y - p->oy; }   // from where the finger landed
     if (c->kind == NXT_BUTTON) t->pressed[p->ctl] = c->buttons;
     else if (c->kind == NXT_DPAD) t->pressed[p->ctl] = dpad_dir(dx, dy, c->r);
     else {
@@ -189,7 +198,7 @@ static void drive(nxin_touch *t, nxin_pointer *p) {   // a pointer on a control:
 static void release(nxin_touch *t, int ctl) {
     if (ctl < 0) return;
     t->pressed[ctl] = 0;
-    if (t->c[ctl].kind == NXT_STICK) t->sx[t->c[ctl].stick] = t->sy[t->c[ctl].stick] = 0;
+    if (t->c[ctl].kind == NXT_STICK || t->c[ctl].kind == NXT_ZONE) t->sx[t->c[ctl].stick] = t->sy[t->c[ctl].stick] = 0;
 }
 static int in_game(const nxin_touch *t, float x, float y) { return x >= t->gx && y >= t->gy && x < t->gx + t->gw && y < t->gy + t->gh; }
 int nxin_touch_event(nxin_touch *t, int action, int id, float x, float y) {
@@ -202,6 +211,8 @@ int nxin_touch_event(nxin_touch *t, int action, int id, float x, float y) {
         if (k >= 0 || t->np >= 16) return 0;
         nxin_pointer *p = &t->p[t->np++]; p->id = id; p->x = x; p->y = y; p->slot = -1;
         p->ctl = t->enabled ? hit(t, x, y) : -1;
+        if (p->ctl < 0 && t->enabled) p->ctl = zone(t, x, y);
+        p->ox = x; p->oy = y;
         if (p->ctl >= 0) { for (int i = 0; i < t->np - 1; i++) if (t->p[i].ctl == p->ctl) { p->ctl = -2; return 0; } drive(t, p); return 1; }   // a control has one pointer
         if (!in_game(t, x, y)) { p->ctl = -2; return 0; }
         p->ctl = -1;

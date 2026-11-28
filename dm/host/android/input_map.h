@@ -53,10 +53,12 @@ void nxin_stick(float x, float y, float deadzone, int32_t *ox, int32_t *oy);   /
 // ---------- On-screen controls ----------
 // A data model the launcher draws: each control has a centre in normalized screen coordinates (0..1, origin top left) and a radius in units of the screen height,
 // so circles stay round on any aspect ratio. Touches that land on a control drive it; every other touch inside the game's picture is a touchscreen finger
-enum { NXT_BUTTON = 0, NXT_STICK = 1, NXT_DPAD = 2 };
+enum { NXT_BUTTON = 0, NXT_STICK = 1, NXT_DPAD = 2, NXT_ZONE = 3 };
+// NXT_ZONE: a floating stick (stick 0 or 1). A touch that lands on no control inside its band takes it, centred where the finger landed, and the tilt is measured from
+// there with the radius r (in units of the screen height). The band: stick 0 the screen's left side up to x, stick 1 its right side from x; both from y to the bottom
 #define NXT_MAX 24
 typedef struct { int kind; uint64_t buttons; int stick; float x, y, r; char label[8]; } nxhost_touch_control;   // stick: 0 left, 1 right (NXT_STICK only)
-typedef struct { int id, ctl, slot; float x, y; } nxin_pointer;   // ctl: control index, or -1 for a touchscreen finger in slot (dm_touch id), -2 for a touch outside both
+typedef struct { int id, ctl, slot; float x, y, ox, oy; } nxin_pointer;   // ctl: control index, or -1 for a touchscreen finger in slot (dm_touch id), -2 for a touch outside both; ox / oy: where it landed (a floating stick's centre)
 typedef struct {
     nxhost_touch_control c[NXT_MAX]; int n;
     int enabled;                    // 0: the controls are hidden and every touch goes to the game's touchscreen

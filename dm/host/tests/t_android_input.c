@@ -129,6 +129,31 @@ static void t_layout(void) {
     CHECK(nxin_touch_set_layout(&t, NULL, 0, &kept) == 3 && kept == 13 && ctl(&t, DM_BTN_A) >= 0, "the default layout back: %d", kept);
     nxin_touch_pad(&t, &b, &lx, &ly, &rx, &ry); CHECK(b == 0 && rx == 0 && ry == 0, "and nothing held");
 }
+// Floating sticks (NXT_ZONE): a touch in a stick's band, off every control, is that stick's centre; the tilt is measured from there. Left band: x up to the zone's x,
+// right band (stick 1): x from it; both from the zone's y down. A button inside a band still wins; one finger per band; the middle stays the touchscreen
+static void t_zone(void) {
+    nxin_touch t; nxin_touch_init(&t); uint64_t b; int32_t lx, ly, rx, ry; int kept = -1;
+    nxhost_touch_control c[3] = {{NXT_ZONE, 0, 0, 0.38f, 0.3f, 0.1f, ""}, {NXT_ZONE, 0, 1, 0.62f, 0.3f, 0.1f, ""}, {NXT_BUTTON, DM_BTN_A, 0, 0.9f, 0.85f, 0.05f, "A"}};
+    CHECK(nxin_touch_set_layout(&t, c, 3, &kept) == 0 && kept == 3, "zones taken: %d", kept);
+    float full = 0.1f * 0.8f * 9.0f / 16.0f;   // full tilt (radius x STICK_FULL, in units of the height) as a step in x on a 16:9 screen
+    CHECK(nxin_touch_event(&t, AM_DOWN, 1, 0.2f, 0.6f) == 1, "a touch in the left band takes the left stick");
+    nxin_touch_pad(&t, &b, &lx, &ly, &rx, &ry); CHECK(lx == 0 && ly == 0, "centred where the finger landed: %d %d", lx, ly);
+    nxin_touch_event(&t, AM_MOVE, 1, 0.2f + full * 1.5f, 0.6f);
+    nxin_touch_pad(&t, &b, &lx, &ly, &rx, &ry); CHECK(lx == DM_STICK_MAX && ly == 0, "pushed right past full tilt: %d %d", lx, ly);
+    CHECK(nxin_touch_event(&t, AM_POINTER_DOWN, 2, 0.1f, 0.7f) == 0, "a second finger in the same band is ignored");
+    CHECK(nxin_touch_event(&t, AM_POINTER_DOWN, 3, 0.9f, 0.85f) == 1, "A inside the right band is still A");
+    CHECK(nxin_touch_event(&t, AM_POINTER_DOWN, 4, 0.75f, 0.5f) == 1, "the right band takes the right stick");
+    nxin_touch_event(&t, AM_MOVE, 4, 0.75f, 0.5f - 0.08f);
+    nxin_touch_pad(&t, &b, &lx, &ly, &rx, &ry); CHECK(b == DM_BTN_A && rx == 0 && ry == DM_STICK_MAX, "A + camera up: %#llx %d %d", (unsigned long long)b, rx, ry);
+    CHECK(nxin_touch_event(&t, AM_POINTER_DOWN, 5, 0.5f, 0.5f) == 2, "the middle is the touchscreen");
+    CHECK(nxin_touch_event(&t, AM_POINTER_DOWN, 6, 0.2f, 0.1f) == 2, "above the band is the touchscreen");
+    nxin_touch_event(&t, AM_POINTER_UP, 1, 0, 0);
+    nxin_touch_pad(&t, &b, &lx, &ly, &rx, &ry); CHECK(lx == 0 && ly == 0 && ry == DM_STICK_MAX, "lifting the left finger centres only the left stick");
+    CHECK(nxin_touch_event(&t, AM_POINTER_DOWN, 7, 0.3f, 0.4f) == 1, "the next touch in the band takes it again, centred there");
+    nxin_touch_pad(&t, &b, &lx, &ly, &rx, &ry); CHECK(lx == 0 && ly == 0, "centred at the new touch: %d %d", lx, ly);
+    nxin_touch_event(&t, AM_CANCEL, 0, 0, 0);
+    nxin_touch_pad(&t, &b, &lx, &ly, &rx, &ry); CHECK(b == 0 && lx == 0 && rx == 0 && ry == 0, "a cancel lets everything go");
+}
 static void t_motion(void) {
     float acc[3], rot[3];
     // lying face up: +9.81 m/s² on z is gravity (0, 0, -1) in the Switch frame
@@ -189,7 +214,7 @@ static void t_fit(void) {
 }
 int main(void) {
     t_map(); t_fit();
-    t_keys(); t_pad(); t_touch(); t_layout(); t_motion(); t_shake();
+    t_keys(); t_pad(); t_touch(); t_layout(); t_zone(); t_motion(); t_shake();
     if (fails) { printf("t_android_input: %d failures\n", fails); return 1; }
     printf("t_android_input: ok\n");
     return 0;
