@@ -32,16 +32,17 @@
 #include "fsr3fg/fi_inpainting.h"
 #include "fsr3fg/alpha_one.h"
 #include "fsr3fg/camera_mv.h"
+#include "fsr3fg/fi_reconstruct_and_dilate.h"
 #include <float.h>
 
 // Os passes e os tipos de binding na ordem do shader (docs/fsr3fg/bindings.txt): T imagem amostrada, I imagem de armazenamento, U bloco uniforme,
 // B storage buffer, - um número de binding que o shader não declara. Os passes da interpolação têm ainda o sampler linear no binding 1000
 enum { P_LUMA, P_PYR, P_HIST, P_DIV, P_SEARCH, P_FILTER, P_SCALE,
-       P_FI_SETUP, P_FI_RPD, P_FI_GMV, P_FI_GPYR, P_FI_OFV, P_FI_DISO, P_FI_INTERP, P_FI_IPYR, P_FI_INPAINT, P_ALPHA, P_MV, P_N };
+       P_FI_SETUP, P_FI_RPD, P_FI_GMV, P_FI_GPYR, P_FI_OFV, P_FI_DISO, P_FI_INTERP, P_FI_IPYR, P_FI_INPAINT, P_ALPHA, P_MV, P_FI_RD, P_N };
 #define P_FI_FIRST P_FI_SETUP
 #define PYR_VIEWS 13   // rw_inpainting_pyramid0..12
 static const char *const g_kinds[P_N] = {"TIU", "IIIIIIIUU", "TIU", "IIIIU", "TTIIU", "TIU", "TTTIIU",
-    "TIIIIIBU", "TTTTIU", "TTTTTIIU", "TTB" "IIIIIIIIIIIII" "UU", "TTTTT-IIU", "TTTTTTTIU", "TTTTTTTTBIU", "TB" "IIIIIIIIIIIII" "UU", "TTTT---IU", "IIIIB", "TIIU"};
+    "TIIIIIBU", "TTTTIU", "TTTTTIIU", "TTB" "IIIIIIIIIIIII" "UU", "TTTTT-IIU", "TTTTTTTIU", "TTTTTTTTBIU", "TB" "IIIIIIIIIIIII" "UU", "TTTT---IU", "IIIIB", "TIIU", "TTIIIU"};
 static const struct { const uint32_t *code; size_t size; } g_code[P_N] = {
     {FSR3FG_OF_PREPARE_LUMA_SPV, sizeof FSR3FG_OF_PREPARE_LUMA_SPV},
     {FSR3FG_OF_LUMINANCE_PYRAMID_SPV, sizeof FSR3FG_OF_LUMINANCE_PYRAMID_SPV},
@@ -61,10 +62,11 @@ static const struct { const uint32_t *code; size_t size; } g_code[P_N] = {
     {FSR3FG_FI_INPAINTING_SPV, sizeof FSR3FG_FI_INPAINTING_SPV},
     {FSR3FG_ALPHA_ONE_SPV, sizeof FSR3FG_ALPHA_ONE_SPV},
     {FSR3FG_CAMERA_MV_SPV, sizeof FSR3FG_CAMERA_MV_SPV},
+    {FSR3FG_FI_RECONSTRUCT_AND_DILATE_SPV, sizeof FSR3FG_FI_RECONSTRUCT_AND_DILATE_SPV},
 };
 static const char *const g_names[P_N] = {"prepare luma", "luminance pyramid", "scd histogram", "scd divergence", "search", "filter", "scale",
     "fi setup", "fi reconstruct previous depth", "fi game motion vector field", "fi game vector field inpainting pyramid", "fi optical flow vector field",
-    "fi disocclusion mask", "fi interpolation", "fi inpainting pyramid", "fi inpainting", "alpha one", "camera mv"};
+    "fi disocclusion mask", "fi interpolation", "fi inpainting pyramid", "fi inpainting", "alpha one", "camera mv", "fi reconstruct and dilate"};
 
 // cbFI (std140, 176 bytes; ffx_frameinterpolation_callbacks_glsl.h) e cbInpaintingPyramid (16 bytes)
 typedef struct {
@@ -121,6 +123,8 @@ struct fsr3fg_chain {
     VkBuffer sbuf; VkDeviceMemory smem; uint8_t *smap; uint64_t stats_count; int stats_pending;
     // Os motion vectors de câmera (DM_FSR3FG_CAMERA_MV, vka_fgcam.c): a profundidade e as matrizes deste quadro (cam_depth nulo = sem), e a view-projection do anterior
     VkImageView cam_depth; float cam_inv_view[12], cam_vp[16], cam_proj[5], prev_vp[16]; int have_prev_vp;
+    // A entrada crua do reconstruct_and_dilate do SDK (camera_mv escreve aqui; ele dilata para dmv / ddepth e reconstrói recon_prev); cam_used: o último quadro teve câmera
+    fg_tex mv_raw, depth_raw; int cam_used;
 };
 
 static struct {
@@ -332,6 +336,7 @@ fsr3fg_chain *fsr3fg_chain_new(VkExtent2D e, size_t gens, const VkImage *outs, c
     const uint32_t w = e.width, h = e.height;
     ok = ok && tex_make(&c->fi_out, VK_FORMAT_R8G8B8A8_UNORM, w, h, 0) && tex_make(&c->dmv, VK_FORMAT_R16G16_SFLOAT, w, h, 0) && tex_make(&c->ddepth, VK_FORMAT_R32_SFLOAT, w, h, 0) &&
          tex_make(&c->recon_prev, VK_FORMAT_R32_UINT, w, h, 0) && tex_make(&c->recon_interp, VK_FORMAT_R32_UINT, w, h, 0) &&
+         tex_make(&c->mv_raw, VK_FORMAT_R16G16_SFLOAT, w, h, 0) && tex_make(&c->depth_raw, VK_FORMAT_R32_SFLOAT, w, h, 0) &&
          tex_make(&c->gmvx, VK_FORMAT_R32_UINT, w, h, 0) && tex_make(&c->gmvy, VK_FORMAT_R32_UINT, w, h, 0) &&
          tex_make(&c->ofx, VK_FORMAT_R32_UINT, w, h, 0) && tex_make(&c->ofy, VK_FORMAT_R32_UINT, w, h, 0) &&
          tex_make(&c->diso, VK_FORMAT_R8G8_UNORM, w, h, 0) && tex_make(&c->distortion, VK_FORMAT_R8G8_UNORM, 1, 1, 0) &&
@@ -363,7 +368,7 @@ void fsr3fg_chain_free(fsr3fg_chain *c) {
     }
     tex_free(&c->of_rgba);
     tex_free(&c->vec); tex_free(&c->scd_out); tex_free(&c->hist); tex_free(&c->prev_hist); tex_free(&c->scd_temp);
-    fg_tex *fi[] = {&c->fi_out, &c->dmv, &c->ddepth, &c->recon_prev, &c->recon_interp, &c->gmvx, &c->gmvy, &c->ofx, &c->ofy, &c->diso, &c->distortion, &c->confidence};
+    fg_tex *fi[] = {&c->fi_out, &c->mv_raw, &c->depth_raw, &c->dmv, &c->ddepth, &c->recon_prev, &c->recon_interp, &c->gmvx, &c->gmvy, &c->ofx, &c->ofy, &c->diso, &c->distortion, &c->confidence};
     for (size_t i = 0; i < sizeof fi / sizeof *fi; i++) tex_free(fi[i]);
     for (int i = 0; i < PYR_VIEWS; i++) if (c->pyr_lv[i]) vk.vkDestroyImageView(V.dev, c->pyr_lv[i], NULL);
     if (c->pyr_view) vk.vkDestroyImageView(V.dev, c->pyr_view, NULL);
@@ -430,7 +435,7 @@ void fsr3fg_chain_shared(fsr3fg_chain *c, VkCommandBuffer cb, uint64_t count) {
         clear(cb, &c->scd_temp); clear(cb, &c->scd_out); clear(cb, &c->hist); clear(cb, &c->prev_hist);
         for (int s = 0; s < 2; s++) for (int l = 0; l < OF_LEVELS; l++) clear(cb, &c->luma[s][l]);
         vka_img_barrier(cb, c->fi_out.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-        fg_tex *fi[] = {&c->dmv, &c->ddepth, &c->recon_prev, &c->recon_interp, &c->gmvx, &c->gmvy, &c->ofx, &c->ofy, &c->diso, &c->distortion, &c->confidence};
+        fg_tex *fi[] = {&c->mv_raw, &c->depth_raw, &c->dmv, &c->ddepth, &c->recon_prev, &c->recon_interp, &c->gmvx, &c->gmvy, &c->ofx, &c->ofy, &c->diso, &c->distortion, &c->confidence};
         for (size_t i = 0; i < sizeof fi / sizeof *fi; i++) vka_img_barrier(cb, fi[i]->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
         vka_img_barrier(cb, c->pyr, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
         vka_barrier(cb);
@@ -598,7 +603,16 @@ void fsr3fg_chain_generate(fsr3fg_chain *c, VkCommandBuffer cb, uint64_t count, 
         //  - a máscara de desoclusão: com a profundidade toda igual, ComputeDepthClip dá 0 e a máscara sai (1, 1) em todo pixel. Ela vira um preenchimento com
         //    (1, 1): só pular o passe deixaria a máscara (0, 0) do setup, e a interpolação tomaria tudo por desocluído (peso de inpainting 1 na tela toda)
         const int full = VKA_ENV("DM_FSR3FG_FULL", 0) || cam;
-        if (cam) { VkImageView v[] = {c->cam_depth, c->dmv.view, c->ddepth.view}; pass(cb, P_MV, v, k_mv, 0, rx, ry, 1); }
+        if (cam) {   // os vetores de câmera crus, depois o reconstruct_and_dilate do SDK: vetores e profundidade dilatados e a profundidade reconstruída do quadro anterior
+            { VkImageView v[] = {c->cam_depth, c->mv_raw.view, c->depth_raw.view}; pass(cb, P_MV, v, k_mv, 0, rx, ry, 1); }
+            clear(cb, &c->recon_prev);
+            vka_barrier(cb);
+            { VkImageView v[] = {c->mv_raw.view, c->depth_raw.view, c->recon_prev.view, c->dmv.view, c->ddepth.view}; pass(cb, P_FI_RD, v, k_fi, 0, rx, ry, 1); }
+        } else if (c->cam_used) {   // a câmera sumiu: sem vetores e profundidade velhos do último quadro que a teve
+            clear(cb, &c->dmv); clear(cb, &c->ddepth); clear(cb, &c->recon_prev);
+            vka_barrier(cb);
+        }
+        c->cam_used = cam;
         if (full) {
             clear(cb, &c->recon_interp);
             vka_barrier(cb);
