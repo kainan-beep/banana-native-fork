@@ -1558,7 +1558,18 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (started) Native.motionRotation(getDisplay().getRotation());
     }
 
-    @Override public void surfaceCreated(SurfaceHolder h) { Native.setSurface(h.getSurface()); }
+    // DM_DISPLAY_HZ=<Hz> (env.txt, env-<id>.txt or the game's lines): the refresh rate the game's surface asks the display for (Surface.setFrameRate), e.g. 90 for 45 fps
+    // with frame generation without the uneven 2-1 cadence of 45 on 60 Hz; 0 or unset: the system's choice (60 Hz on the RedMagic Astra)
+    private void askRefresh(android.view.Surface sf) {
+        float displayHz = 0;   // env.txt, then the game's own env-<id>.txt (the last line wins, as for the host)
+        File files = getExternalFilesDir(null);
+        List<String> lines = new ArrayList<>(quietEnv(new File(files, "env.txt"))); lines.addAll(quietEnv(new File(files, "env-" + titleId() + ".txt")));
+        for (String l : lines) if (l.startsWith("DM_DISPLAY_HZ=")) try { displayHz = Float.parseFloat(l.substring(14).trim()); } catch (NumberFormatException e) { Native.note("[RED] DM_DISPLAY_HZ: not a number: " + l); }
+        if (displayHz <= 0 || sf == null || !sf.isValid()) return;
+        try { sf.setFrameRate(displayHz, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, android.view.Surface.CHANGE_FRAME_RATE_ALWAYS); Native.note("[nxlaunch] display: asked " + displayHz + " Hz (DM_DISPLAY_HZ)"); }
+        catch (RuntimeException e) { Native.note("[RED] DM_DISPLAY_HZ " + displayHz + ": " + e); }
+    }
+    @Override public void surfaceCreated(SurfaceHolder h) { askRefresh(h.getSurface()); Native.setSurface(h.getSurface()); }
     // The replay letterboxes the game's 16:9 picture into the window (vka_present.c); TouchControls gives the host that rectangle (nxhost_touch_layout) with its own size
     @Override public void surfaceChanged(SurfaceHolder h, int format, int w, int ht) { Native.setSurface(h.getSurface()); }
     @Override public void surfaceDestroyed(SurfaceHolder h) { Native.setSurface(null); }
