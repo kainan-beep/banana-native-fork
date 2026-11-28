@@ -16,6 +16,7 @@
 #include <math.h>
 #ifdef NX_LSFG
 #include "lsfg/lsfg.h"
+#include "vka_fsr3fg.h"
 #endif
 
 static _Atomic int g_on = -1, g_mult = 2, g_target, g_flow = 75, g_quality, g_state;   // g_state: 0 off, 1 generating, 2 on and not generating, -1 unavailable
@@ -66,7 +67,9 @@ enum { NFG = 3 };
 static struct {
     int state;                         // 0 not tried, 1 ready (modules loaded), -1 unavailable
     lsfg_modules mods;
-    lsfg_chain *chain; VkExtent2D ext; int flow, quality; size_t gens;   // gens: the generated frames a game frame can have in this chain; quality: its shader set
+    lsfg_chain *chain; VkExtent2D ext;
+    fsr3fg_chain *fc; int fsr3;   // DM_FG_BACKEND=fsr3 (vka_fsr3fg.c): o FSR 3 da AMD no lugar do LSFG, sem Lossless.dll; fc é a cadeia dele
+    int flow, quality; size_t gens;   // gens: the generated frames a game frame can have in this chain; quality: its shader set
     vka_img *out[LSFG_MAX_GENERATIONS]; VkImageView out_view[LSFG_MAX_GENERATIONS];
     VkCommandPool pool; struct { VkCommandBuffer cb; VkFence fence; vka_img *held; int timed, serial, flow, probed; size_t ng; uint64_t probe_count; unsigned cgen; } fr[NFG]; unsigned fi;
     unsigned cgen, still_frames;   // cgen: the chain made (counted; the GPU time's average starts again); still_frames: game frames not generated for a still picture
@@ -101,6 +104,13 @@ static int device_ok(void) {
 static int load(void) {
     if (F.state) return F.state > 0;
     if (!device_ok()) return 0;
+    { const char *b = getenv("DM_FG_BACKEND"); F.fsr3 = b && !strcmp(b, "fsr3"); }
+    if (F.fsr3) {
+        if (!fsr3fg_ready()) { unavailable("FSR 3: %s", fsr3fg_why()); return 0; }
+        VLOG("frame generation: FSR 3 backend (DM_FG_BACKEND=fsr3), no Lossless.dll needed");
+        F.state = 1;
+        return 1;
+    }
     const char *path = getenv("DM_LSFG_DLL");
     if (!path || !*path) { unavailable("%s", "no Lossless.dll (the launcher looks in Documents/Emulation/bios, Switch2 and the app's files; or pick it in the launcher)"); return 0; }
     uint64_t t0 = now_ns();
@@ -112,10 +122,12 @@ static int load(void) {
 }
 
 static void teardown(void) {
-    if (!F.chain && !F.out[0]) return;
+    if (!F.chain && !F.fc && !F.out[0]) return;
     vka_queue_idle();   // (a CPU wait: a gate holding the queue opens, vka_dev.c)
     for (int i = 0; i < NFG; i++) if (F.fr[i].held) { vka_tex_drop(F.fr[i].held); F.fr[i].held = NULL; }
-    lsfg_chain_free(F.chain); F.chain = NULL;
+    if (F.chain) lsfg_chain_free(F.chain);
+    F.chain = NULL;
+    fsr3fg_chain_free(F.fc); F.fc = NULL;
     for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) {
         if (F.out_view[i]) vk.vkDestroyImageView(V.dev, F.out_view[i], NULL);
         F.out_view[i] = VK_NULL_HANDLE;
@@ -221,10 +233,11 @@ static int rebuild_now(VkExtent2D e, int flow, size_t gens, int quality) {
     VkImage imgs[LSFG_MAX_GENERATIONS] = {0};
     for (size_t i = 0; i < gens && i < LSFG_MAX_GENERATIONS; i++) { if (!(F.out[i] = out_new(e, (int)i, &F.out_view[i]))) { teardown(); return 0; } imgs[i] = F.out[i]->img; }
     uint64_t t0 = now_ns();
-    F.chain = lsfg_chain_new(&F.mods, e, flow ? flow / 100.0f : 1.0f, gens, quality, imgs, F.out_view);
-    if (!F.chain) { teardown(); return 0; }
+    if (F.fsr3) { if (!(F.fc = fsr3fg_chain_new(e, gens, imgs))) { teardown(); return 0; } }
+    else F.chain = lsfg_chain_new(&F.mods, e, flow ? flow / 100.0f : 1.0f, gens, quality, imgs, F.out_view);
+    if (!F.chain && !F.fc) { teardown(); return 0; }
     F.ext = e; F.flow = flow; F.gens = gens; F.quality = quality; F.cgen++;
-    { VkExtent2D pe; lsfg_chain_probe(F.chain, &pe); probe_make(pe); }   // (without it the still-picture check is off)
+    { VkExtent2D pe; if (F.fc) fsr3fg_chain_probe(F.fc, &pe); else lsfg_chain_probe(F.chain, &pe); probe_make(pe); }   // (without it the still-picture check is off)
     VLOG("frame generation: chain for %ux%u, %s shaders, up to %zu generated frames, made in %.1f ms", e.width, e.height, quality ? "quality" : "performance", gens, (now_ns() - t0) / 1e6);
     return 1;
 }
@@ -273,6 +286,7 @@ static float half_f(uint16_t h) {
     return s ? -v : v;
 }
 static void fg_dump(unsigned k, uint64_t count, size_t ng) {
+    if (!F.chain) return;   // (o backend FSR 3 não tem as imagens de depuração do LSFG)
     lsfg_dbg_img im[16]; int n = lsfg_chain_debug_images(F.chain, im, 12);
     for (size_t g = 0; g < ng && n < 16; g++) { static const char *gn[3] = {"gen0", "gen1", "gen2"}; im[n++] = (lsfg_dbg_img){F.out[g]->img, F.ext, VK_FORMAT_R8G8B8A8_UNORM, gn[g]}; }
     VkDeviceSize off[16], tot = 0;
@@ -334,7 +348,7 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     if (vka_hung()) return 0;
     int on = atomic_load(&g_on) > 0, mult = atomic_load(&g_mult), target = atomic_load(&g_target), flow = atomic_load(&g_flow);
     if (!on) {
-        if (F.chain) { teardown(); VLOG("frame generation off"); }
+        if (F.chain || F.fc) { teardown(); VLOG("frame generation off"); }
         if (F.state >= 0) { atomic_store(&g_state, 0); reason("%s", "off"); }
         vka_fps_fg(F.state < 0 ? -1 : 0, 1);
         return 0;
@@ -410,7 +424,7 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
         } else F.af_dir = 0;
         flow = F.auto_flow;
     }
-    if (!F.chain || F.ext.width != e.width || F.ext.height != e.height || F.flow != flow || F.gens < gens || F.quality != quality) {
+    if ((!F.chain && !F.fc) || F.ext.width != e.width || F.ext.height != e.height || F.flow != flow || F.gens < gens || F.quality != quality) {
         if (!rebuild(e, flow, gens, quality)) { vka_tex_drop(im); unavailable("%s", "the frame generation chain could not be made (see the [RED] lines)"); vka_fps_fg(-1, 1); return 0; }
     }
     F.pacer.decoupled = &nxhost_fps_decoupled && nxhost_fps_decoupled();   // the game's speed follows its measured rate (hle_fpslock.c sead_rate), not only held by the limiter
@@ -475,7 +489,8 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     if (timed) T.write(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, T.qp, 2 * k);
     // DM_FG_UI=layer: the chain reads this frame's picture without UI (vka_fgui.c), when its frame has one of the chain's size
     vka_fgui_frame u; int ugot = vka_fgui_take(serial, &u);
-    VkImage in_c = lsfg_chain_input(F.chain, count);   // the input this frame is copied into
+    if (F.fc) fsr3fg_chain_begin(F.fc, cb);
+    VkImage in_c = F.fc ? fsr3fg_chain_input(F.fc, count) : lsfg_chain_input(F.chain, count);   // the input this frame is copied into
     int use_pre = ugot && u.has_ui && vka_fgui_layer() && u.w == e.width && u.h == e.height && !cx && !cy, cutg = vka_fgui_cut();
     if (use_pre) {
         VkImageCopy c = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {(uint32_t)cw, (uint32_t)ch, 1}};
@@ -489,15 +504,20 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     }
     int pa = (int)((count + 1) & 1), pc_ = (int)(count & 1), force = count >= 1 && F.in_pre[pa] != use_pre, dch = count >= 1 && F.in_mv[pa] != u.has_mv;
     F.in_pre[pc_] = use_pre; F.in_mv[pc_] = u.has_mv;
-    if (warm) lsfg_chain_shared(F.chain, cb, count);
-    if (ng) lsfg_chain_generate(F.chain, cb, count, ng, in_order);
+    if (F.fc) {
+        if (warm) fsr3fg_chain_shared(F.fc, cb, count);
+        if (ng) fsr3fg_chain_generate(F.fc, cb, count, ng);
+    } else {
+        if (warm) lsfg_chain_shared(F.chain, cb, count);
+        if (ng) lsfg_chain_generate(F.chain, cb, count, ng, in_order);
+    }
     if (timed) T.write(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, T.qp, 2 * k + 1);
     F.fr[k].timed = timed; F.fr[k].serial = in_order; F.fr[k].ng = ng; F.fr[k].flow = F.flow; F.fr[k].cgen = F.cgen;
     vka_barrier(cb);   // the outputs for the presents after this
     // C's UI layer over the generated frames, and frame C again across a scene cut (DM_FG_CUT=repeat) or a change between pre-UI and post-UI input. Off: nothing recorded
-    if (ng && (use_pre || cutg || force)) vka_fgui_post(cb, k, lsfg_chain_input(F.chain, count + 1), lsfg_chain_input(F.chain, count), F.out_view, ng, e.width, e.height, &u, use_pre, force, dch, count);
+    if (ng && !F.fc && (use_pre || cutg || force)) vka_fgui_post(cb, k, lsfg_chain_input(F.chain, count + 1), lsfg_chain_input(F.chain, count), F.out_view, ng, e.width, e.height, &u, use_pre, force, dch, count);
     if (warm && F.probe_buf) {   // the still-picture check's probe, behind the barrier above (the shared passes wrote it)
-        VkExtent2D pe; VkImage pimg = lsfg_chain_probe(F.chain, &pe);
+        VkExtent2D pe; VkImage pimg = F.fc ? fsr3fg_chain_probe(F.fc, &pe) : lsfg_chain_probe(F.chain, &pe);
         VkBufferImageCopy pc = {(VkDeviceSize)k * F.probe_stride, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {pe.width, pe.height, 1}};
         vk.vkCmdCopyImageToBuffer(cb, pimg, VK_IMAGE_LAYOUT_GENERAL, F.probe_buf, 1, &pc);
         VkMemoryBarrier hb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
