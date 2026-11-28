@@ -1,0 +1,36 @@
+frameinterpolation_compute_game_vector_field_inpainting_pyramid LS ('256', '1', '1') sets {'0'}
+    0:r_game_motion_vector_field_x 1:r_game_motion_vector_field_y 2:rw_counters 3:rw_inpainting_pyramid0 4:rw_inpainting_pyramid1 5:rw_inpainting_pyramid2 6:rw_inpainting_pyramid3 7:rw_inpainting_pyramid4 8:rw_inpainting_pyramid5 9:rw_inpainting_pyramid6 10:rw_inpainting_pyramid7 11:rw_inpainting_pyramid8 12:rw_inpainting_pyramid9 13:rw_inpainting_pyramid10 14:rw_inpainting_pyramid11 15:rw_inpainting_pyramid12 16:cbFI 17:cbInpaintingPyramid 1000:s_LinearClamp
+frameinterpolation_compute_inpainting_pyramid LS ('256', '1', '1') sets {'0'}
+    0:r_output 1:rw_counters 2:rw_inpainting_pyramid0 3:rw_inpainting_pyramid1 4:rw_inpainting_pyramid2 5:rw_inpainting_pyramid3 6:rw_inpainting_pyramid4 7:rw_inpainting_pyramid5 8:rw_inpainting_pyramid6 9:rw_inpainting_pyramid7 10:rw_inpainting_pyramid8 11:rw_inpainting_pyramid9 12:rw_inpainting_pyramid10 13:rw_inpainting_pyramid11 14:rw_inpainting_pyramid12 15:cbFI 16:cbInpaintingPyramid 1000:s_LinearClamp
+frameinterpolation_debug_view LS ('8', '8', '1') sets {'0'}
+    0:r_game_motion_vector_field_x 1:r_game_motion_vector_field_y 2:r_optical_flow_motion_vector_field_x 3:r_optical_flow_motion_vector_field_y 4:r_disocclusion_mask 5:r_present_backbuffer 6:r_inpainting_pyramid 7:r_current_interpolation_source 8:r_input_distortion_field 9:rw_output 10:cbFI 1000:s_LinearClamp
+frameinterpolation_disocclusion_mask LS ('8', '8', '1') sets {'0'}
+    0:r_game_motion_vector_field_x 1:r_game_motion_vector_field_y 2:r_reconstructed_depth_previous_frame 3:r_dilated_depth 4:r_reconstructed_depth_interpolated_frame 5:r_inpainting_pyramid 6:r_input_distortion_field 7:rw_disocclusion_mask 8:cbFI 1000:s_LinearClamp
+frameinterpolation_game_motion_vector_field LS ('8', '8', '1') sets {'0'}
+    0:r_dilated_motion_vectors 1:r_dilated_depth 2:r_previous_interpolation_source 3:r_current_interpolation_source 4:r_input_distortion_field 5:rw_game_motion_vector_field_x 6:rw_game_motion_vector_field_y 7:cbFI 1000:s_LinearClamp
+frameinterpolation_inpainting LS ('8', '8', '1') sets {'0'}
+    0:r_optical_flow_scd 1:r_inpainting_pyramid 2:r_present_backbuffer 3:r_current_interpolation_source 7:rw_output 8:cbFI 1000:s_LinearClamp
+frameinterpolation_optical_flow_vector_field LS ('8', '8', '1') sets {'0'}
+    0:r_optical_flow 1:r_optical_flow_confidence 2:r_dilated_depth 3:r_previous_interpolation_source 4:r_current_interpolation_source 6:rw_optical_flow_motion_vector_field_x 7:rw_optical_flow_motion_vector_field_y 8:cbFI 1000:s_LinearClamp
+frameinterpolation LS ('8', '8', '1') sets {'0'}
+    0:r_game_motion_vector_field_x 1:r_game_motion_vector_field_y 2:r_optical_flow_motion_vector_field_x 3:r_optical_flow_motion_vector_field_y 4:r_previous_interpolation_source 5:r_current_interpolation_source 6:r_disocclusion_mask 7:r_inpainting_pyramid 8:r_counters 9:rw_output 10:cbFI 1000:s_LinearClamp
+frameinterpolation_reconstruct_and_dilate LS ('8', '8', '1') sets {'0'}
+    0:r_input_motion_vectors 1:r_input_depth 2:rw_reconstructed_depth_previous_frame 3:rw_dilated_motion_vectors 4:rw_dilated_depth 5:cbFI 1000:s_LinearClamp
+frameinterpolation_reconstruct_previous_depth LS ('8', '8', '1') sets {'0'}
+    0:r_dilated_motion_vectors 1:r_dilated_depth 2:r_current_interpolation_source 3:r_input_distortion_field 4:rw_reconstructed_depth_interpolated_frame 5:cbFI 1000:s_LinearClamp
+frameinterpolation_setup LS ('8', '8', '1') sets {'0'}
+    0:r_optical_flow_scd 1:rw_game_motion_vector_field_x 2:rw_game_motion_vector_field_y 3:rw_optical_flow_motion_vector_field_x 4:rw_optical_flow_motion_vector_field_y 5:rw_disocclusion_mask 6:rw_counters 7:cbFI 1000:s_LinearClamp
+opticalflow_compute_luminance_pyramid LS ('256', '1', '1') sets {'0'}
+    0:rw_optical_flow_input 1:rw_optical_flow_input_level_1 2:rw_optical_flow_input_level_2 3:rw_optical_flow_input_level_3 4:rw_optical_flow_input_level_4 5:rw_optical_flow_input_level_5 6:rw_optical_flow_input_level_6 7:cbOF 8:cbOF_SPD
+opticalflow_compute_optical_flow_advanced_pass_v5.spv LS ('64', '1', '1') sets {'0'}
+    0:r_optical_flow_input 1:r_optical_flow_previous_input 2:rw_optical_flow 3:rw_optical_flow_scd_output 4:cbOF
+opticalflow_compute_scd_divergence LS ('256', '1', '1') sets {'0'}
+    0:rw_optical_flow_scd_histogram 1:rw_optical_flow_scd_previous_histogram 2:rw_optical_flow_scd_temp 3:rw_optical_flow_scd_output 4:cbOF
+opticalflow_filter_optical_flow_pass_v5.spv LS ('16', '4', '1') sets {'0'}
+    0:r_optical_flow_previous 1:rw_optical_flow 2:cbOF
+opticalflow_generate_scd_histogram LS ('32', '8', '1') sets {'0'}
+    0:r_optical_flow_input 1:rw_optical_flow_scd_histogram 2:cbOF
+opticalflow_prepare_luma LS ('16', '16', '1') sets {'0'}
+    0:r_input_color 1:rw_optical_flow_input 2:cbOF
+opticalflow_scale_optical_flow_advanced_pass_v5.spv LS ('4', '4', '4') sets {'0'}
+    0:r_optical_flow_input 1:r_optical_flow_previous_input 2:r_optical_flow 3:rw_optical_flow_next_level 4:rw_optical_flow_scd_output 5:cbOF
