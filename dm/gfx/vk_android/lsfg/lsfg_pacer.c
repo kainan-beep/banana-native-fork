@@ -114,7 +114,12 @@ lsfg_plan lsfg_pacer_plan(lsfg_pacer *p, size_t capacity, int multiplier, int ta
         if (target > 0 && target * BURST_TARGET_RATIO > burst) burst = target * BURST_TARGET_RATIO;
         if (1.0f / interval > burst) { defer_evaluations(p, interval); p->output_credit = 0; return none; }
     }
-    if (interval > 1.0f / MINIMUM_BASE_RATE) { stabilize(p, now); return none; }
+    // Um quadro do jogo acima de 100 ms: o par é descontínuo e este quadro não gera. Com multiplicador fixo não há base a medir de novo, então a
+    // geração volta no próximo quadro normal (antes: 1 s parado, uns 20 quadros a 20 fps); com alvo de fps a estabilização de 1 s continua
+    if (interval > 1.0f / MINIMUM_BASE_RATE) {
+        if (!target_rate) { p->smoothed_interval = 0; p->output_credit = 0; return none; }
+        stabilize(p, now); return none;
+    }
     p->smoothed_interval = p->smoothed_interval > 0 ? p->smoothed_interval + (interval - p->smoothed_interval) * INTERVAL_SMOOTHING : interval;
     if (!previous_generations) {
         float measured = 1.0f / p->smoothed_interval;
