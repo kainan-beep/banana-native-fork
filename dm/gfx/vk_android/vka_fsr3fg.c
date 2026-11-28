@@ -231,12 +231,13 @@ const char *fsr3fg_why(void) { return G.why[0] ? G.why : "not tried"; }
 
 static VkBuffer g_pass_buf;   // o storage buffer ('B') do próximo passe: os contadores da interpolação
 static void pass(VkCommandBuffer cb, int p, const VkImageView *views, uint32_t ubo_off, uint32_t ubo2_off, uint32_t gx, uint32_t gy, uint32_t gz) {
-    VkWriteDescriptorSet w[32]; VkDescriptorImageInfo ii[32]; VkDescriptorBufferInfo bi[4]; uint32_t n = 0, nb = 0, ni = 0, b = 0;
+    VkWriteDescriptorSet w[32]; VkDescriptorImageInfo ii[32]; VkDescriptorBufferInfo bi[4]; uint32_t n = 0, nb = 0, ni = 0, b = 0, nu = 0;   // nu: os blocos uniformes já ligados (nb conta também o storage buffer)
     for (const char *k = g_kinds[p]; *k; k++, b++) {
         if (*k == '-') continue;   // um binding que o shader não declara
         w[n] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = b, .descriptorCount = 1};
-        if (*k == 'U') {   // os blocos do passe em ordem: cbOF / cbFI, depois cbOF_SPD / cbInpaintingPyramid
-            bi[nb] = (VkDescriptorBufferInfo){G.ubo, nb == 0 ? ubo_off : ubo2_off, SLOT};
+        if (*k == 'U') {   // os blocos do passe em ordem: cbOF / cbFI, depois cbOF_SPD / cbInpaintingPyramid. Contados à parte: um 'B' antes do 'U' (fi setup,
+            // fi interpolation, as pirâmides) fazia o cbFI receber ubo2_off (0 nessas chamadas: a entrada 0 do anel, de outro quadro)
+            bi[nb] = (VkDescriptorBufferInfo){G.ubo, nu++ == 0 ? ubo_off : ubo2_off, SLOT};
             w[n].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; w[n].pBufferInfo = &bi[nb++];
         } else if (*k == 'B') {
             bi[nb] = (VkDescriptorBufferInfo){g_pass_buf, 0, VK_WHOLE_SIZE};

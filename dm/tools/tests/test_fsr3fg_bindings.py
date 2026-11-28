@@ -131,6 +131,20 @@ def check_blocks(src):
     return bad
 
 
+def check_ubo_order(src, kinds):
+    """O 1º bloco uniforme de cada passe é o argumento ubo_off de pass(), o 2º é ubo2_off. A escolha tem de contar só os 'U': com o contador
+    de buffers (que inclui o 'B'), fi setup / fi interpolation / as pirâmides ligavam o cbFI no deslocamento errado (0, outra entrada do anel)."""
+    body = src[src.index('static void pass('):]
+    body = body[:body.index('\n}\n')]
+    sel = re.search(r'\{G\.ubo,\s*(\w+)\+\+\s*==\s*0\s*\?\s*ubo_off\s*:\s*ubo2_off', body)
+    affected = [i for i, k in enumerate(kinds) if 'B' in k and 'U' in k and k.index('B') < k.index('U')]
+    if not sel or sel.group(1) == 'nb':
+        print('FALHA ubo order: pass() escolhe ubo_off / ubo2_off por um contador que inclui o storage buffer (%d passes com B antes de U)' % len(affected))
+        return 1
+    print('ok    ubo order: pass() conta os blocos uniformes à parte (%s), %d passes com B antes de U' % (sel.group(1), len(affected)))
+    return 0
+
+
 def main():
     src = open(SRC).read()
     kinds, syms = c_tables(src)
@@ -159,6 +173,7 @@ def main():
             print('ok    %-42s %d bindings%s' % (name, len(shader), (', sobram na tabela %s (descartados pelo -O)' % extra) if extra else ''))
     print('%d passes, %d com erro' % (len(kinds), bad))
     bad += check_blocks(src)
+    bad += check_ubo_order(src, kinds)
     return 1 if bad else 0
 
 
