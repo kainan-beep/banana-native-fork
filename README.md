@@ -134,3 +134,19 @@ from [kartnative](https://github.com/pahorema/kartnative) (pahorema) and switch2
 to everyone who reported issues or sent pull requests.
 
 Only use games you own. Don't ask for games, keys or dumps.
+
+## Legal
+
+- This repository contains **no** game files, ROMs, keys, firmware or other copyrighted content from Nintendo or any
+  game publisher. It is a clean-room reimplementation of system interfaces plus open source code under the licenses
+  listed above.
+- It only runs games from dumps you make yourself from cartridges and consoles you own. I test it exclusively with
+  dumps of games I own.
+- Requests for games, keys or dumps will be closed. Do not share them in issues or pull requests.
+- Not affiliated with or endorsed by Nintendo. All trademarks belong to their owners.
+
+### About this fork
+
+Fork maintained by [kainan-beep](https://github.com/kainan-beep) on top of the upstream project credited above. My
+changes focus on Android performance: upscaling, frame generation and display refresh rate handling. See the commit
+history for details.
